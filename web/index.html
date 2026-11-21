@@ -82,6 +82,9 @@ function wmText(el, label){
     el.appendChild(ts);
   });
 }
+// What Shift turns a key into on a US host layout, for keys whose legend doesn't say.
+var US_SHIFT = { "1":"!","2":"@","3":"#","4":"$","5":"%","6":"^","7":"&","8":"*","9":"(","0":")",
+  "-":"_","=":"+","[":"{","]":"}","\\":"|",";":":","'":"\"",",":"<",".":">","/":"?","`":"~" };
 function heldMods(m){ var h = []; if (m & 0x88) h.push("super"); if (m & 0x11) h.push("ctrl"); if (m & 0x44) h.push("alt"); if (m & 0x22) h.push("shift"); return h; }
 var nodes = [], hud = null, layerIndex = {}, howTo = {}, bounds = null, posIdx = {}, legendRows = [];
 
@@ -217,7 +220,8 @@ function render(){
     var n = nodes[i];
     var eff = (st.effective && st.effective[i]) || 0;
     var l = k.legends[eff] || {};
-    var tap = st.shift && l.s ? l.s : (l.t || "");
+    var shifted = l.s || US_SHIFT[l.t] || "";
+    var tap = st.shift && shifted ? shifted : (l.t || "");
     if (tap === "▽") tap = "";
     var act = activator(l);
     var sub = l.h || "";
