@@ -634,18 +634,26 @@ fn send_layer(hub: &Hub, name: &str, on: bool) -> bool {
 
 /// Follows niri's focused window and applies --focus-layer rules on focus changes
 /// (edge-triggered, so manual toggles inside the window are left alone).
+/// Each matching window's mode is remembered when you leave it (which of the rule's
+/// layers were on) and restored when you come back; a window seen for the first time
+/// gets the rule's first layer.
 fn watch_focus(hub: &Arc<Hub>, rules: Vec<FocusRule>) {
+    use std::collections::HashMap;
     use std::io::BufRead;
-    let focused = || -> Option<(String, String)> {
+    // (window id, rule index) of the focused window, if a rule matches it.
+    let focused = || -> Option<(u64, usize)> {
         let out = std::process::Command::new("niri").args(["msg", "--json", "focused-window"]).output().ok()?;
         let v: Value = serde_json::from_slice(&out.stdout).ok()?;
-        Some((v["app_id"].as_str().unwrap_or("").to_string(), v["title"].as_str().unwrap_or("").to_string()))
+        let (app, title) = (v["app_id"].as_str().unwrap_or(""), v["title"].as_str().unwrap_or(""));
+        let rule = rules.iter().position(|r| r.pattern.is_match(app) || r.pattern.is_match(title))?;
+        Some((v["id"].as_u64().unwrap_or(0), rule))
     };
-    let matching = |w: &Option<(String, String)>| -> Option<usize> {
-        let (app, title) = w.as_ref()?;
-        rules.iter().position(|r| r.pattern.is_match(app) || r.pattern.is_match(title))
+    let layer_on = |name: &str| -> bool {
+        let idx = hub.display.lock().unwrap().as_ref().and_then(|d| d.layers.iter().position(|l| l == name));
+        idx.is_some_and(|i| hub.live.lock().unwrap().layers >> i & 1 == 1)
     };
-    let mut current: Option<usize> = None;
+    let mut memory: HashMap<u64, Vec<String>> = HashMap::new(); // window id -> rule layers that were on
+    let mut current: Option<(u64, usize)> = None;
     let mut seen_connects = 0;
     loop {
         let child = std::process::Command::new("niri")
@@ -660,29 +668,38 @@ fn watch_focus(hub: &Arc<Hub>, rules: Vec<FocusRule>) {
         eprintln!("[layerview] focus rules: following niri's focused window ({} rule(s))", rules.len());
         let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
         for line in lines.map_while(Result::ok) {
+            if line.contains("WindowClosed") {
+                if let Some(id) = serde_json::from_str::<Value>(&line).ok().and_then(|v| v["WindowClosed"]["id"].as_u64()) {
+                    memory.remove(&id);
+                }
+            }
             if !(line.contains("WindowFocusChanged") || line.contains("WindowOpenedOrChanged")
                 || line.contains("WindowsChanged") || line.contains("WorkspaceActivated"))
             {
                 continue;
             }
-            let now = matching(&focused());
+            let now = focused();
             let connects = hub.connects.load(std::sync::atomic::Ordering::Relaxed);
             let replugged = connects != seen_connects;
             if now == current && !replugged {
                 continue;
             }
-            if let Some(old) = current.filter(|&o| Some(o) != now) {
-                for l in &rules[old].layers {
+            // Leaving a matching window: remember its mode, then turn its layers off.
+            if let Some((id, rule)) = current.filter(|c| Some(*c) != now) {
+                let on: Vec<String> = rules[rule].layers.iter().filter(|l| layer_on(l)).cloned().collect();
+                eprintln!("[layerview] focus: left window {id} with {}", if on.is_empty() { "none on".into() } else { on.join("+") });
+                memory.insert(id, on);
+                for l in &rules[rule].layers {
                     send_layer(hub, l, false);
                 }
             }
-            if let Some(new) = now.filter(|&n| Some(n) != current || replugged) {
-                if send_layer(hub, &rules[new].layers[0], true) {
-                    eprintln!("[layerview] focus: {} on", rules[new].layers[0]);
+            // Entering one: restore what it had, or the rule's first layer for a new window.
+            if let Some((id, rule)) = now.filter(|n| Some(*n) != current || replugged) {
+                let want = memory.get(&id).cloned().unwrap_or_else(|| vec![rules[rule].layers[0].clone()]);
+                for l in &rules[rule].layers {
+                    send_layer(hub, l, want.contains(l));
                 }
-            }
-            if now.is_none() && current.is_some() {
-                eprintln!("[layerview] focus: left {}", rules[current.unwrap()].layers.join("+"));
+                eprintln!("[layerview] focus: window {id} -> {}", if want.is_empty() { "none".into() } else { want.join("+") });
             }
             current = now;
             seen_connects = connects;
