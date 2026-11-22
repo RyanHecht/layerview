@@ -1,0 +1,5 @@
+# Lets this repo be used as a ZMK module (west project): see zmk/README.md.
+name: layerview
+build:
+  cmake: zmk
+  kconfig: zmk/Kconfig

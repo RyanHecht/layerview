@@ -1,0 +1,9 @@
+config LAYERVIEW_HOST_LAYERS
+    bool "Let the host turn layers on/off over Raw HID (layerview focus rules)"
+    depends on RAW_HID
+    default y
+    help
+      Listens for Raw HID reports [0xF3, op, layer] from the host:
+      op 1 activates the layer, op 0 deactivates it. layerview uses this to
+      switch layers when a window gains or loses focus (e.g. a game layer).
+      Only the central half has Raw HID, so this runs there.

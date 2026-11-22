@@ -15,6 +15,7 @@ mod usage;
 
 use layerview_format::{default_alerts_path, default_display_path, DisplayFile};
 use serde_json::{json, Value};
+use std::os::unix::ffi::OsStrExt;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -51,6 +52,10 @@ struct Hub {
     transition: Mutex<Value>,
     esc_pos: Mutex<Option<usize>>,
     track_usage: std::sync::atomic::AtomicBool,
+    /// hidraw path of the keyboard's Raw HID interface while connected (for host->keyboard writes).
+    raw_path: Mutex<Option<std::ffi::CString>>,
+    /// Bumped on every (re)connect, so focus rules can re-apply after a replug.
+    connects: std::sync::atomic::AtomicU64,
 }
 
 impl Hub {
@@ -193,11 +198,19 @@ struct Args {
     display: PathBuf,
     niri: Option<PathBuf>,
     usage: bool,
+    focus_rules: Vec<FocusRule>,
+}
+
+/// `--focus-layer 'REGEX=Layer[+Layer...]'`: while a window whose app id or title matches
+/// REGEX is focused, the first layer is on; when focus leaves, all listed layers go off.
+struct FocusRule {
+    pattern: regex::Regex,
+    layers: Vec<String>,
 }
 
 fn parse_args() -> Args {
     let default_niri = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/niri/config.kdl")).filter(|p| p.exists());
-    let mut args = Args { listen: "127.0.0.1:8740".into(), device_filter: String::new(), display: default_display_path(), niri: default_niri, usage: true };
+    let mut args = Args { listen: "127.0.0.1:8740".into(), device_filter: String::new(), display: default_display_path(), niri: default_niri, usage: true, focus_rules: vec![] };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -207,11 +220,20 @@ fn parse_args() -> Args {
             "--niri-config" => args.niri = Some(PathBuf::from(it.next().expect("--niri-config needs a file"))),
             "--no-niri" => args.niri = None,
             "--no-usage" => args.usage = false,
+            "--focus-layer" => {
+                let v = it.next().expect("--focus-layer needs REGEX=Layer[+Layer...]");
+                let (re, layers) = v.rsplit_once('=').expect("--focus-layer needs REGEX=Layer[+Layer...]");
+                let pattern = regex::Regex::new(re).unwrap_or_else(|e| panic!("--focus-layer: bad regex {re:?}: {e}"));
+                args.focus_rules.push(FocusRule { pattern, layers: layers.split('+').map(str::to_string).collect() });
+            }
             "-h" | "--help" => {
                 println!(
-                    "layerview [--listen 127.0.0.1:8740] [--device NAME] [--display FILE] [--niri-config FILE | --no-niri] [--no-usage]\n\n\
+                    "layerview [--listen 127.0.0.1:8740] [--device NAME] [--display FILE] [--niri-config FILE | --no-niri] [--no-usage]\n\
+                     \x20         [--focus-layer 'REGEX=Layer[+Layer...]']...\n\n\
                      Live layer/keymap display for a ZMK keyboard running the KeyPeek layer notifier.\n\
                      --display defaults to {} (registered by zmk-uf2-flash).\n\
+                     --focus-layer: under niri, turn Layer on while a window whose app id or title matches REGEX\n\
+                     \x20 is focused, and all listed layers off when focus leaves (firmware needs layerview's ZMK module).\n\
                      Binds localhost by default: the stream reveals every key you press.",
                     default_display_path().display()
                 );
@@ -227,7 +249,7 @@ fn parse_args() -> Args {
 }
 
 fn main() {
-    let args = parse_args();
+    let mut args = parse_args();
     let hub = Arc::new(Hub::default());
     hub.track_usage.store(args.usage, std::sync::atomic::Ordering::Relaxed);
     hub.refresh_status();
@@ -269,6 +291,11 @@ fn main() {
     if let Some(path) = args.niri.clone() {
         let hub = Arc::clone(&hub);
         thread::spawn(move || watch_niri(&hub, path));
+    }
+    if !args.focus_rules.is_empty() {
+        let hub = Arc::clone(&hub);
+        let rules = std::mem::take(&mut args.focus_rules);
+        thread::spawn(move || watch_focus(&hub, rules));
     }
     live_loop(&hub, &args.device_filter.to_lowercase());
 }
@@ -541,6 +568,8 @@ fn live_loop(hub: &Arc<Hub>, filter: &str) {
         };
         hub.update_live(|l| *l = Live { connected: true, layers: 1, pressed: vec![], mods: 0 });
         hub.refresh_status();
+        *hub.raw_path.lock().unwrap() = Some(path.clone());
+        hub.connects.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         spawn_modifier_reader(Arc::clone(hub), &path);
 
         let mut buf = [0u8; 64];
@@ -574,8 +603,92 @@ fn live_loop(hub: &Arc<Hub>, filter: &str) {
                 Err(_) => break,
             }
         }
+        *hub.raw_path.lock().unwrap() = None;
         hub.update_live(|l| *l = Live::default());
         hub.refresh_status();
+    }
+}
+
+const HOST_LAYER_PACKET: u8 = 0xF3;
+
+/// Asks the keyboard to turn a layer (by name) on or off. Returns false if it couldn't.
+fn send_layer(hub: &Hub, name: &str, on: bool) -> bool {
+    let Some(index) = hub.display.lock().unwrap().as_ref().and_then(|d| d.layers.iter().position(|l| l == name)) else {
+        eprintln!("[layerview] focus rule: no layer named {name:?} in the display file");
+        return false;
+    };
+    let Some(path) = hub.raw_path.lock().unwrap().clone() else { return false };
+    let mut report = [0u8; 33]; // report id 0 + 32-byte payload
+    report[1] = HOST_LAYER_PACKET;
+    report[2] = on as u8;
+    report[3] = index as u8;
+    let res = std::fs::OpenOptions::new()
+        .write(true)
+        .open(std::ffi::OsStr::from_bytes(path.as_bytes()))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &report));
+    if let Err(e) = &res {
+        eprintln!("[layerview] focus rule: could not send {name} {}: {e}", if on { "on" } else { "off" });
+    }
+    res.is_ok()
+}
+
+/// Follows niri's focused window and applies --focus-layer rules on focus changes
+/// (edge-triggered, so manual toggles inside the window are left alone).
+fn watch_focus(hub: &Arc<Hub>, rules: Vec<FocusRule>) {
+    use std::io::BufRead;
+    let focused = || -> Option<(String, String)> {
+        let out = std::process::Command::new("niri").args(["msg", "--json", "focused-window"]).output().ok()?;
+        let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+        Some((v["app_id"].as_str().unwrap_or("").to_string(), v["title"].as_str().unwrap_or("").to_string()))
+    };
+    let matching = |w: &Option<(String, String)>| -> Option<usize> {
+        let (app, title) = w.as_ref()?;
+        rules.iter().position(|r| r.pattern.is_match(app) || r.pattern.is_match(title))
+    };
+    let mut current: Option<usize> = None;
+    let mut seen_connects = 0;
+    loop {
+        let child = std::process::Command::new("niri")
+            .args(["msg", "--json", "event-stream"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else {
+            thread::sleep(Duration::from_secs(10));
+            continue;
+        };
+        eprintln!("[layerview] focus rules: following niri's focused window ({} rule(s))", rules.len());
+        let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        for line in lines.map_while(Result::ok) {
+            if !(line.contains("WindowFocusChanged") || line.contains("WindowOpenedOrChanged")
+                || line.contains("WindowsChanged") || line.contains("WorkspaceActivated"))
+            {
+                continue;
+            }
+            let now = matching(&focused());
+            let connects = hub.connects.load(std::sync::atomic::Ordering::Relaxed);
+            let replugged = connects != seen_connects;
+            if now == current && !replugged {
+                continue;
+            }
+            if let Some(old) = current.filter(|&o| Some(o) != now) {
+                for l in &rules[old].layers {
+                    send_layer(hub, l, false);
+                }
+            }
+            if let Some(new) = now.filter(|&n| Some(n) != current || replugged) {
+                if send_layer(hub, &rules[new].layers[0], true) {
+                    eprintln!("[layerview] focus: {} on", rules[new].layers[0]);
+                }
+            }
+            if now.is_none() && current.is_some() {
+                eprintln!("[layerview] focus: left {}", rules[current.unwrap()].layers.join("+"));
+            }
+            current = now;
+            seen_connects = connects;
+        }
+        let _ = child.wait();
+        thread::sleep(Duration::from_secs(5));
     }
 }
 
