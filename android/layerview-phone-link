@@ -52,8 +52,34 @@ check_battery() {
   fi
 }
 
+# Phones on USB with an ADB interface (class ff/42/01), whether or not adb sees them.
+adb_interfaces() {
+  local d n=0
+  for d in /sys/bus/usb/devices/*:*; do
+    [ "$(cat "$d/bInterfaceClass" 2>/dev/null)$(cat "$d/bInterfaceSubClass" 2>/dev/null)$(cat "$d/bInterfaceProtocol" 2>/dev/null)" = "ff4201" ] && n=$((n + 1))
+  done
+  echo "$n"
+}
+
+# The adb server can get stuck: started at boot before login granted USB access it
+# keeps saying "no permissions", and after heavy memory pressure it can stop seeing
+# a phone that is plugged in. Restart it (at most once a minute) when either happens.
+last_restart=0
+heal_adb() {
+  local listed; listed=$(adb devices 2>/dev/null | awk 'NR>1 && NF')
+  local stuck=""
+  grep -q "no permissions" <<<"$listed" && stuck="no permissions"
+  [ -z "$stuck" ] && (( $(adb_interfaces) > $(grep -c . <<<"$listed") )) && stuck="phone on USB but not listed"
+  [ -z "$stuck" ] && return
+  (( $(date +%s) - last_restart < 60 )) && return
+  last_restart=$(date +%s)
+  echo "adb looks stuck ($stuck): restarting the adb server"
+  adb kill-server >/dev/null 2>&1; adb start-server >/dev/null 2>&1
+}
+
 tick=0
 while true; do
+  heal_adb
   for serial in $(adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}'); do
     if ! adb -s "$serial" reverse --list 2>/dev/null | grep -q "tcp:$PORT tcp:$PORT"; then
       adb -s "$serial" shell pm path "$PKG" >/dev/null 2>&1 || continue
